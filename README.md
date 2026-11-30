@@ -1,6 +1,6 @@
 # VMS-prediction
 
-Proyecto de análisis de datos enfocado en comprender y predecir la formación de colas en el Sistema de Ordeño Voluntario (VMS) del CAETEC.
+Proyecto de análisis de datos enfocado en comprender y predecir la formación de colas en el Sistema de Ordeño Voluntario (VMS) del CAETEC - Green Frontier.
 
 **Objetivo general:** identificar patrones temporales y condiciones recurrentes asociados con la formación de colas en el sistema de ordeño automático, con el fin de generar información que contribuya a comprender su funcionamiento y apoyar la toma de decisiones.
 
