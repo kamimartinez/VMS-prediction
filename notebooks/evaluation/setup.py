@@ -1,8 +1,8 @@
 """Utilidades para evaluar los modelos guardados sobre el test cronológico.
 
-Uso en el notebook:
+Uso en los notebooks:
 
-    from model_eval import load_test_data, prepare_models
+    from setup import load_test_data, prepare_models
 
     data = load_test_data()
     models, predictions = prepare_models(data)
@@ -36,6 +36,8 @@ MODEL_FILES = {
 MLP_MODEL_FILE = Path("mlp") / "mlp_classifier.joblib"
 GRU_SCALER_FILE = Path("gru") / "gru_E2_w48_scaler.joblib"
 GRU_CONFIG_FILE = Path("gru") / "gru_E2_w48_config.json"
+LSTM_PREPROCESSOR_FILE = Path("lstm") / "preprocessor.joblib"
+LSTM_CONFIG_FILE = Path("lstm") / "lstm_config.json"
 LOGISTIC_THRESHOLD_FILE = (
     Path("logistic-regression") / "logistic_regresion_threshold.json"
 )
@@ -77,7 +79,13 @@ class TestData:
     validation_end: int
     test_rows: np.ndarray
     gru_decision_threshold: float
+    gru_window: int
+    gru_horizon: int
     logistic_decision_threshold: float
+    lstm_decision_threshold: float
+    lstm_window: int
+    lstm_horizon: int
+    lstm_validation_cutoff: pd.Timestamp
     target: str = TARGET
     label_threshold: float = LABEL_THRESHOLD
 
@@ -89,13 +97,18 @@ class TestData:
 
 def _find_project_root() -> Path:
     root = next(
-        (path for path in (Path.cwd(), *Path.cwd().parents)
-         if (path / "models").is_dir() and (path / "data").is_dir()),
+        (
+            path
+            for path in Path(__file__).resolve().parents
+            if (path / "models").is_dir()
+            and (path / "data").is_dir()
+            and (path / "notebooks" / "evaluation" / "setup.py").is_file()
+        ),
         None,
     )
     if root is None:
         raise FileNotFoundError(
-            "No se encontró la raíz del proyecto con las carpetas data/ y models/."
+            "No se encontró la raíz del proyecto desde notebooks/evaluation/setup.py."
         )
     return root
 
@@ -136,7 +149,7 @@ def _load_logistic_decision_threshold(models_path: Path) -> float:
     return float(threshold)
 
 
-def _load_gru_decision_threshold(models_path: Path) -> float:
+def _load_gru_config(models_path: Path) -> dict:
     path = models_path / GRU_CONFIG_FILE
     if not path.exists():
         raise FileNotFoundError(
@@ -169,7 +182,82 @@ def _load_gru_decision_threshold(models_path: Path) -> float:
         raise ValueError(
             f"La definición de cola en {path} debe ser {LABEL_THRESHOLD}."
         )
-    return float(threshold)
+    window = config.get("window")
+    horizon = config.get("horizon", 1)   # los modelos viejos (sin horizon) predicen el bloque siguiente
+    if (
+        isinstance(window, bool)
+        or not isinstance(window, int)
+        or window < 1
+        or isinstance(horizon, bool)
+        or not isinstance(horizon, int)
+        or horizon < 1
+    ):
+        raise ValueError(f"Ventana u horizonte GRU inválido en {path}.")
+    return {"decision_threshold": float(threshold), "window": window, "horizon": horizon}
+
+
+def _load_lstm_config(models_path: Path) -> dict:
+    path = models_path / LSTM_CONFIG_FILE
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No se encontró la configuración LSTM: {path}. "
+            "Ejecuta la celda de exportación en lstm_2.ipynb."
+        )
+
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Configuración LSTM inválida: {path}") from exc
+
+    if not isinstance(config, dict):
+        raise ValueError(f"La configuración LSTM debe ser un objeto JSON: {path}")
+
+    threshold = config.get("decision_threshold")
+    label_threshold = config.get("label_threshold")
+    window = config.get("window")
+    horizon = config.get("horizon")
+    cutoff = config.get("validation_cutoff")
+    if (
+        isinstance(threshold, bool)
+        or not isinstance(threshold, (int, float))
+        or not np.isfinite(threshold)
+        or not 0 <= threshold <= 1
+    ):
+        raise ValueError(f"Umbral de decisión LSTM inválido en {path}.")
+    if (
+        isinstance(label_threshold, bool)
+        or not isinstance(label_threshold, (int, float))
+        or label_threshold != LABEL_THRESHOLD
+    ):
+        raise ValueError(
+            f"La definición de cola en {path} debe ser {LABEL_THRESHOLD}."
+        )
+    if config.get("objective") != "punto":
+        raise ValueError(
+            f"La evaluación LSTM requiere objective='punto' en {path}."
+        )
+    if (
+        isinstance(window, bool)
+        or not isinstance(window, int)
+        or window < 1
+        or isinstance(horizon, bool)
+        or not isinstance(horizon, int)
+        or horizon < 1
+    ):
+        raise ValueError(f"Ventana u horizonte LSTM inválido en {path}.")
+    try:
+        validation_cutoff = pd.Timestamp(cutoff)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Fecha validation_cutoff LSTM inválida en {path}.") from exc
+    if pd.isna(validation_cutoff):
+        raise ValueError(f"Fecha validation_cutoff LSTM inválida en {path}.")
+
+    return {
+        "decision_threshold": float(threshold),
+        "window": window,
+        "horizon": horizon,
+        "validation_cutoff": validation_cutoff,
+    }
 
 
 def load_test_data(project_root=None, verbose: bool = True) -> TestData:
@@ -177,8 +265,9 @@ def load_test_data(project_root=None, verbose: bool = True) -> TestData:
     project_root = Path(project_root) if project_root else _find_project_root()
     split_path = project_root / "data" / "test_data.npz"
     models_path = project_root / "models"
-    gru_decision_threshold = _load_gru_decision_threshold(models_path)
+    gru_config = _load_gru_config(models_path)
     logistic_decision_threshold = _load_logistic_decision_threshold(models_path)
+    lstm_config = _load_lstm_config(models_path)
 
     if not split_path.exists():
         raise FileNotFoundError(
@@ -222,8 +311,14 @@ def load_test_data(project_root=None, verbose: bool = True) -> TestData:
         train_end=train_end,
         validation_end=validation_end,
         test_rows=test_rows,
-        gru_decision_threshold=gru_decision_threshold,
+        gru_decision_threshold=gru_config["decision_threshold"],
+        gru_window=gru_config["window"],
+        gru_horizon=gru_config["horizon"],
         logistic_decision_threshold=logistic_decision_threshold,
+        lstm_decision_threshold=lstm_config["decision_threshold"],
+        lstm_window=lstm_config["window"],
+        lstm_horizon=lstm_config["horizon"],
+        lstm_validation_cutoff=lstm_config["validation_cutoff"],
     )
 
     if verbose:
@@ -263,7 +358,7 @@ def _predict_scores(model, features):
     return model.predict(features, batch_size=256, verbose=0).reshape(-1)
 
 
-# ----- GRU y TCN ----------------------------------------------------------
+# ----- GRU y TCN (cada uno con su propia ventana y horizonte) ----------------------------------------------------------
 def _build_sequence_values(data: TestData):
     full_data = data.full_data
     frame = full_data.copy()
@@ -321,65 +416,77 @@ def _make_tcn_scaler(sequence_values, train_end: int, n_features: int):
     return scale
 
 
-def _predict_gru_tcn(data: TestData, models: dict) -> dict:
-    sequence_columns, sequence_values = _build_sequence_values(data)
-    n_features = len(sequence_columns)
+def _predict_sequence(data: TestData, model, scale, sequence_values,
+                      window: int, horizon: int, name: str) -> pd.Series:
+    """Predice cada bloque de test t con la ventana [t-horizon-window+1, t-horizon].
 
-    window_size = int(models["GRU"].input_shape[1])
-    for name in ("GRU", "TCN"):
-        _check_input_shape(models[name], (window_size, n_features), name)
-    if int(models["TCN"].input_shape[1]) != window_size:
-        raise ValueError(
-            "GRU y TCN deben usar el mismo tamaño de ventana para esta evaluación."
-        )
-
-    scalers = {
-        "GRU": _make_gru_scaler(data.models_path, n_features),
-        "TCN": _make_tcn_scaler(sequence_values, data.train_end, n_features),
-    }
-
+    horizon=1  -> la ventana termina en el bloque anterior (siguiente bloque).
+    horizon=48 -> la ventana termina 24 h antes (mismo bloque del día siguiente).
+    Solo se usan ventanas sin huecos de tiempo entre su inicio y el objetivo,
+    igual que en el entrenamiento.
+    """
     ordered = data.full_data.sort_values(["ms", "bloque_tiempo"], kind="stable")
     step = np.timedelta64(30, "m")
-
-    batches = {name: [] for name in scalers}
-    row_id_batches = []
+    offset = window - 1 + horizon
+    score_parts, id_parts = [], []
 
     for _, robot_rows in ordered.groupby("ms", sort=False):
         row_ids = robot_rows["__row_id__"].to_numpy(dtype=np.int64)
         times = robot_rows["bloque_tiempo"].to_numpy(dtype="datetime64[ns]")
-        if len(row_ids) <= window_size:
+        if len(row_ids) <= offset:
             continue
 
-        windows = np.lib.stride_tricks.sliding_window_view(
-            sequence_values[row_ids], window_size, axis=0
-        ).transpose(0, 2, 1)
-        starts = np.arange(len(row_ids) - window_size)
-        windows = windows[: len(starts)]  # la última ventana no tiene target
-        targets = starts + window_size
-
+        targets = np.arange(offset, len(row_ids))
+        starts = targets - offset
         gaps = np.r_[0, (np.diff(times) != step).astype(np.int64)]
         gap_prefix = np.cumsum(gaps)
-        continuous = (gap_prefix[targets] - gap_prefix[starts]) == 0
-        selected = continuous & (row_ids[targets] >= data.validation_end)
+        selected = (
+            (gap_prefix[targets] - gap_prefix[starts] == 0)
+            & (row_ids[targets] >= data.validation_end)
+        )
         if not selected.any():
             continue
 
-        selected_windows = windows[selected]
-        row_id_batches.append(row_ids[targets[selected]])
-        for name, scale in scalers.items():
-            scaled = scale(selected_windows)
-            batches[name].append(_predict_scores(models[name], scaled))
-            del scaled
+        windows = np.lib.stride_tricks.sliding_window_view(
+            sequence_values[row_ids], window, axis=0
+        ).transpose(0, 2, 1)
+        scaled = scale(windows[starts[selected]])
+        score_parts.append(_predict_scores(model, scaled))
+        id_parts.append(row_ids[targets[selected]])
+        del scaled
 
-    if not row_id_batches:
-        raise ValueError("No se generaron ventanas de test para GRU/TCN.")
+    if not id_parts:
+        raise ValueError(f"No se generaron ventanas de test para {name}.")
 
-    all_ids = np.concatenate(row_id_batches)
+    all_ids = np.concatenate(id_parts)
     order = np.argsort(all_ids)
-    return {
-        name: pd.Series(np.concatenate(scores)[order], index=all_ids[order])
-        for name, scores in batches.items()
-    }, window_size, n_features
+    return pd.Series(np.concatenate(score_parts)[order], index=all_ids[order])
+
+
+def _predict_gru(data: TestData, model, sequence_columns, sequence_values):
+    """GRU: ventana y horizonte salen de su config (gru_E2_w48_config.json)."""
+    n_features = len(sequence_columns)
+    shape = (data.gru_window, n_features)
+    _check_input_shape(model, shape, "GRU")
+    scale = _make_gru_scaler(data.models_path, n_features)
+    scores = _predict_sequence(
+        data, model, scale, sequence_values,
+        data.gru_window, data.gru_horizon, "GRU",
+    )
+    return scores, shape
+
+
+def _predict_tcn(data: TestData, model, sequence_columns, sequence_values):
+    """TCN: predice el siguiente bloque (horizonte 1) con la ventana de su modelo."""
+    n_features = len(sequence_columns)
+    window = int(model.input_shape[1])
+    shape = (window, n_features)
+    _check_input_shape(model, shape, "TCN")
+    scale = _make_tcn_scaler(sequence_values, data.train_end, n_features)
+    scores = _predict_sequence(
+        data, model, scale, sequence_values, window, 1, "TCN",
+    )
+    return scores, shape
 
 
 # ----- LSTM ---------------------------------------------------------------
@@ -391,45 +498,77 @@ def _predict_lstm(data: TestData, model, machine_isolated: bool = False):
         frame = _set_single_machine_categories(frame)
     frame = pd.get_dummies(frame, columns=["ms", "temporada"], dtype="float32")
     frame["cola"] = (frame[data.target] > data.label_threshold).astype(np.float32)
+    # The evaluation split contains only observed, continuous half-hour rows.
+    frame["observado"] = np.float32(1.0)
     features = frame.drop(columns="bloque_tiempo")
-
-    dummies = [c for c in features.columns if c.startswith(("ms_", "temporada_"))]
-    categoricals = features.select_dtypes(
-        include=["object", "category", "string"]
-    ).columns.tolist()
-    numerics = [
-        c for c in features.select_dtypes(include="number").columns
-        if c not in dummies and c != "cola"
-    ]
-    preprocessor = ColumnTransformer(
-        transformers=[
-            ("num", Pipeline([
-                ("imputer", SimpleImputer(strategy="median")),
-                ("scaler", StandardScaler()),
-            ]), numerics),
-            ("bin", "passthrough", dummies + ["cola"]),
-            ("cat", OneHotEncoder(handle_unknown="ignore", sparse_output=False),
-             categoricals),
-        ],
-        remainder="drop",
-        verbose_feature_names_out=False,
+    preprocessor_path = data.models_path / LSTM_PREPROCESSOR_FILE
+    if not preprocessor_path.exists():
+        raise FileNotFoundError(
+            f"No se encontró el preprocesador LSTM requerido: {preprocessor_path}"
+        )
+    preprocessor = joblib.load(preprocessor_path)
+    expected_columns = list(preprocessor.feature_names_in_)
+    missing_columns = set(expected_columns) - set(features.columns)
+    extra_columns = set(features.columns) - set(expected_columns)
+    if missing_columns or extra_columns:
+        raise ValueError(
+            "Las variables de evaluación LSTM no coinciden con el preprocesador: "
+            f"faltan={sorted(missing_columns)}, sobran={sorted(extra_columns)}."
+        )
+    matrix = np.asarray(
+        preprocessor.transform(features.loc[:, expected_columns]),
+        dtype=np.float32,
     )
-    preprocessor.fit(features.iloc[:data.train_end])
-    matrix = preprocessor.transform(features).astype(np.float32)
 
-    window = int(model.input_shape[1])
+    window = data.lstm_window
+    horizon = data.lstm_horizon
     _check_input_shape(model, (window, matrix.shape[1]), "LSTM")
-    targets = np.arange(max(data.validation_end, window), len(data.full_data))
-    if machine_isolated:
-        timestamps = pd.to_datetime(data.full_data["bloque_tiempo"])
-        starts = targets - window
-        continuous = (
-            timestamps.iloc[targets].to_numpy() - timestamps.iloc[starts].to_numpy()
-        ) == pd.Timedelta(minutes=30 * window)
-        targets = targets[continuous]
-    indices = targets[:, None] - window + np.arange(window)
-    scores = _predict_scores(model, matrix[indices])
-    return pd.Series(scores, index=targets), (window, matrix.shape[1])
+    offset = window - 1 + horizon
+    step = np.timedelta64(30, "m")
+    cutoff = np.datetime64(data.lstm_validation_cutoff)
+    score_parts = []
+    target_parts = []
+
+    for _, machine_rows in data.full_data.groupby("ms", sort=False):
+        machine_rows = machine_rows.sort_values("bloque_tiempo", kind="stable")
+        row_ids = machine_rows["__row_id__"].to_numpy(dtype=np.int64)
+        timestamps = machine_rows["bloque_tiempo"].to_numpy(
+            dtype="datetime64[ns]"
+        )
+        if len(row_ids) <= offset:
+            continue
+
+        target_positions = np.arange(offset, len(row_ids))
+        starts = target_positions - offset
+        gaps = np.r_[0, (np.diff(timestamps) != step).astype(np.int64)]
+        gap_prefix = np.cumsum(gaps)
+        selected = (
+            (gap_prefix[target_positions] - gap_prefix[starts] == 0)
+            & (timestamps[target_positions] >= cutoff)
+        )
+        target_positions = target_positions[selected]
+        if target_positions.size == 0:
+            continue
+
+        window_starts = target_positions - horizon - window + 1
+        window_ids = row_ids[
+            window_starts[:, None] + np.arange(window)
+        ]
+        score_parts.append(
+            _predict_scores(model, matrix[window_ids])
+        )
+        target_parts.append(row_ids[target_positions])
+
+    if not target_parts:
+        raise ValueError("No se generaron ventanas de test para LSTM.")
+
+    target_ids = np.concatenate(target_parts)
+    scores = np.concatenate(score_parts)
+    order = np.argsort(target_ids)
+    return (
+        pd.Series(scores[order], index=target_ids[order]),
+        (window, matrix.shape[1]),
+    )
 
 
 # ----- Regresión logística --------------------------------------------------
@@ -638,8 +777,14 @@ def prepare_models(
     models["MLPClassifier"] = joblib.load(mlp_path)
 
     predictions = {}
-    seq_preds, window_size, n_seq_features = _predict_gru_tcn(data, models)
-    predictions.update(seq_preds)
+    sequence_columns, sequence_values = _build_sequence_values(data)
+    predictions["GRU"], gru_shape = _predict_gru(
+        data, models["GRU"], sequence_columns, sequence_values
+    )
+    predictions["TCN"], tcn_shape = _predict_tcn(
+        data, models["TCN"], sequence_columns, sequence_values
+    )
+    del sequence_values
 
     predictions["LSTM"], lstm_shape = _predict_lstm(
         data, models["LSTM"], machine_isolated
@@ -655,9 +800,12 @@ def prepare_models(
         print("Variables de entrada:", {
             "Regresión logística": n_logistic,
             "LSTM": lstm_shape,
-            "GRU/TCN": (window_size, n_seq_features),
+            "GRU": gru_shape,
+            "TCN": tcn_shape,
             "MLPClassifier": n_mlp,
         })
+        print(f"Horizonte: GRU={data.gru_horizon}, LSTM={data.lstm_horizon}, TCN=1 "
+              "(1 = siguiente bloque, 48 = día siguiente)")
         print("Filas de test con predicción por modelo:", {
             name: len(values) for name, values in predictions.items()
         })

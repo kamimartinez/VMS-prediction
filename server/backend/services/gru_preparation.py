@@ -8,7 +8,8 @@ import pandas as pd
 
 from services.preparation import SEASON_CATEGORIES, TIME_STEP
 
-WINDOW_SIZE = 48
+DEFAULT_WINDOW = 48
+DEFAULT_HORIZON = 1
 EXPECTED_FEATURES = 27
 
 
@@ -71,40 +72,52 @@ def iter_gru_batches(
     frame: pd.DataFrame,
     scaler,
     *,
+    window: int = DEFAULT_WINDOW,
+    horizon: int = DEFAULT_HORIZON,
     batch_size: int = 512,
-) -> Iterator[tuple[np.ndarray, np.ndarray]]:
-    """Yield global row positions and scaled (48, 27) windows in bounded batches."""
+) -> Iterator[tuple[object, np.ndarray, np.ndarray]]:
+    """Yield (ms, target times, scaled (window, 27) windows) in bounded batches.
+
+    Each window covers `window` continuous 30-minute blocks of one machine and
+    predicts the block `horizon` steps after its last block (horizon=48 -> same
+    block of the next day). Targets after the last uploaded block are included,
+    so the last day of data produces the forecast for the following day.
+    """
     if batch_size < 1:
         raise ValueError("batch_size debe ser mayor que cero.")
+    if window < 1 or horizon < 1:
+        raise ValueError("window y horizon deben ser mayores que cero.")
     ordered, sequence_values = _sequence_values(frame)
     times = pd.to_datetime(ordered["bloque_tiempo"]).to_numpy(
         dtype="datetime64[ns]"
     )
-    for _, group in ordered.groupby("ms", sort=False):
+    step = TIME_STEP.to_timedelta64()
+    for machine, group in ordered.groupby("ms", sort=False):
         positions = group["__prediction_row__"].to_numpy(dtype=np.int64)
-        if len(positions) <= WINDOW_SIZE:
+        if len(positions) < window:
             continue
         machine_times = times[positions]
         windows = np.lib.stride_tricks.sliding_window_view(
-            sequence_values[positions], WINDOW_SIZE, axis=0
+            sequence_values[positions], window, axis=0
         ).transpose(0, 2, 1)
-        targets = np.arange(WINDOW_SIZE, len(positions))
+        ends = np.arange(window - 1, len(positions))
 
         gaps = np.r_[
             0,
-            (np.diff(machine_times) != TIME_STEP.to_timedelta64()).astype(np.int64),
+            (np.diff(machine_times) != step).astype(np.int64),
         ]
         gap_prefix = np.cumsum(gaps)
-        starts = targets - WINDOW_SIZE
-        continuous = (gap_prefix[targets] - gap_prefix[starts]) == 0
-        valid_targets = targets[continuous]
-        if not len(valid_targets):
+        starts = ends - window + 1
+        continuous = (gap_prefix[ends] - gap_prefix[starts]) == 0
+        valid_starts = starts[continuous]
+        if not len(valid_starts):
             continue
+        target_times = machine_times[valid_starts + window - 1] + horizon * step
 
-        for start in range(0, len(valid_targets), batch_size):
-            batch_targets = valid_targets[start:start + batch_size]
-            batch_windows = windows[batch_targets - WINDOW_SIZE]
+        for start in range(0, len(valid_starts), batch_size):
+            batch = slice(start, start + batch_size)
             yield (
-                positions[batch_targets],
-                _scale_windows(batch_windows, scaler),
+                machine,
+                target_times[batch],
+                _scale_windows(windows[valid_starts[batch]], scaler),
             )
