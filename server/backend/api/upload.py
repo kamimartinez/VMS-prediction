@@ -1,3 +1,5 @@
+import asyncio
+import json
 import uuid
 import shutil
 from typing import Literal
@@ -10,20 +12,20 @@ from fastapi import (
     File,
     BackgroundTasks,
     Form,
-    HTTPException
+    HTTPException,
+    Request,
 )
+from fastapi.responses import StreamingResponse
 
 from schemas.jobs import ProcessingJob, FileJob
 from services.storage import save_file
-from services.job_store import create_job, get_job
+from services.job_store import create_job, get_job, subscribe_job, unsubscribe_job
 from services.pipeline import run_pipeline
 from config import (
     MAX_FILES_PER_JOB,
     RESULT_DIR,
     UPLOAD_DIR,
 )
-
-import json
 
 router = APIRouter()
 
@@ -102,6 +104,57 @@ async def get_job_status(job_id: str):
         raise HTTPException(404, "Job not found")
 
     return job
+
+
+@router.get("/jobs/{job_id}/events")
+async def stream_job_events(job_id: str, request: Request):
+    job = get_job(job_id)
+    if not job:
+        raise HTTPException(404, "Job not found")
+
+    terminal_statuses = {"completed", "completed_with_errors", "failed"}
+
+    async def event_stream():
+        listener = subscribe_job(job_id)
+        _, queue = listener
+        try:
+            current = get_job(job_id)
+            if current is None:
+                return
+            initial = current.model_dump(mode="json")
+            yield f"event: job\ndata: {json.dumps(initial)}\n\n"
+            if initial["status"] in terminal_statuses:
+                return
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    payload = await asyncio.wait_for(queue.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    yield ": keep-alive\n\n"
+                    latest = get_job(job_id)
+                    if latest and latest.status in terminal_statuses:
+                        final_payload = latest.model_dump(mode="json")
+                        yield f"event: job\ndata: {json.dumps(final_payload)}\n\n"
+                        break
+                    continue
+
+                yield f"event: job\ndata: {json.dumps(payload)}\n\n"
+                if payload["status"] in terminal_statuses:
+                    break
+        finally:
+            unsubscribe_job(job_id, listener)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/jobs/{job_id}/results")

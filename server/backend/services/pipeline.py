@@ -16,12 +16,82 @@ from services.job_store import get_job, update_file, update_job
 from services.logistic_regression_service import (
     predict as predict_logistic_regression,
 )
+from services.logistic_impact_service import analyze_impact
 from services.preparation import prepare_uploaded_files
 
 MODEL_PREDICTORS = {
     "gru": predict_gru,
     "logistic_regression": predict_logistic_regression,
 }
+
+
+def _gru_report(prepared: pd.DataFrame, predictions: pd.DataFrame) -> dict:
+    """Build the 30-minute forecast and lstm_2-style multi-day chart payload for GRU."""
+    latest_day = prepared["bloque_tiempo"].max().normalize()
+    earliest_day = prepared["bloque_tiempo"].min().normalize()
+    forecast_day = latest_day + pd.Timedelta(days=1)
+    has_eval_day = earliest_day < latest_day
+    day1 = latest_day - pd.Timedelta(days=1) if has_eval_day else latest_day
+
+    threshold = (
+        float(predictions["decision_threshold"].iloc[0])
+        if "decision_threshold" in predictions.columns and not predictions.empty
+        else 0.36
+    )
+
+    def series_points(frame: pd.DataFrame, value: str) -> list[dict]:
+        if frame.empty:
+            return []
+        ordered = frame.sort_values(["ms", "bloque_tiempo"], kind="stable")
+        return [
+            {
+                "machine": str(item.ms),
+                "time": item.bloque_tiempo.isoformat(),
+                "queue_pct": float(getattr(item, value) * 100),
+            }
+            for item in ordered.itertuples(index=False)
+            if pd.notna(getattr(item, value))
+        ]
+
+    forecast_future = predictions[
+        predictions["bloque_tiempo"].dt.normalize().eq(forecast_day)
+    ].sort_values(["ms", "bloque_tiempo"], kind="stable")
+
+    half_hour_predictions = [
+        {
+            "machine": str(item.ms),
+            "time": item.bloque_tiempo.isoformat(),
+            "queue_pct": float(item.score * 100),
+            "predicted_queue": bool(item.predicted_queue),
+        }
+        for item in forecast_future.itertuples(index=False)
+    ]
+
+    if has_eval_day:
+        hist_df = prepared[prepared["bloque_tiempo"].dt.normalize().eq(day1)]
+        eval_real_df = prepared[prepared["bloque_tiempo"].dt.normalize().eq(latest_day)]
+        eval_pred_df = predictions[predictions["bloque_tiempo"].dt.normalize().eq(latest_day)]
+    else:
+        hist_df = prepared[prepared["bloque_tiempo"].dt.normalize().eq(latest_day)]
+        eval_real_df = prepared.iloc[0:0]
+        eval_pred_df = predictions.iloc[0:0]
+
+    return {
+        "latest_available_day": latest_day.date().isoformat(),
+        "forecast_day": forecast_day.date().isoformat(),
+        "day1_date": day1.date().isoformat(),
+        "day2_date": latest_day.date().isoformat() if has_eval_day else None,
+        "day3_date": forecast_day.date().isoformat(),
+        "model_threshold_pct": round(threshold * 100, 2),
+        "real_threshold_pct": 50.0,
+        "half_hour_predictions": half_hour_predictions,
+        "chart": {
+            "day1_actual": series_points(hist_df, "pct_posible_cola"),
+            "day2_actual": series_points(eval_real_df, "pct_posible_cola"),
+            "day2_forecast": series_points(eval_pred_df, "score"),
+            "day3_forecast": series_points(forecast_future, "score"),
+        },
+    }
 
 
 def _report_summary(
@@ -127,6 +197,16 @@ async def run_pipeline(job_id: str) -> None:
         summary = _report_summary(
             job.model, prepared, predictions, len(file_infos)
         )
+        details = {}
+        if job.model == "logistic_regression":
+            try:
+                details["variable_impact"] = analyze_impact(prepared)
+            except ValueError as exc:
+                # Predictions remain useful when a short upload cannot support
+                # a separate explanatory logistic fit.
+                details["impact_error"] = str(exc)
+        elif job.model == "gru":
+            details["gru"] = _gru_report(prepared, predictions)
         result = {
             "job_id": job_id,
             "created_at": datetime.now(timezone.utc).isoformat(),
@@ -134,6 +214,7 @@ async def run_pipeline(job_id: str) -> None:
             "predictions": json.loads(
                 predictions.to_json(orient="records", date_format="iso")
             ),
+            **details,
         }
         result_path = RESULT_DIR / f"{job_id}.json"
         temporary_path = result_path.with_suffix(".json.tmp")

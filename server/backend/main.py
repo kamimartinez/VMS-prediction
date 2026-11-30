@@ -16,16 +16,18 @@ app.include_router(
     tags=["Processing"]
 )
 
-
-@app.get("/health")
+@app.get("/api/health")
 async def health():
     return {"status": "healthy"}
 
 
+frontend_dir = Path(__file__).resolve().parents[1] / "frontend"
+static_dir = frontend_dir / "dist"
+
 app.mount(
     "/",
     StaticFiles(
-        directory=Path(__file__).resolve().parents[1] / "frontend",
+        directory=static_dir if static_dir.is_dir() else frontend_dir,
         html=True,
     ),
     name="frontend",

@@ -5,13 +5,14 @@ Proyecto de análisis de datos enfocado en comprender y predecir la formación d
 **Objetivo general:** identificar patrones temporales y condiciones recurrentes asociados con la formación de colas en el sistema de ordeño automático, con el fin de generar información que contribuya a comprender su funcionamiento y apoyar la toma de decisiones.
 
 **Objetivos específicos:**
-- **Segmentar periodos de operación:** aplicar técnicas de *clustering* para distinguir periodos con y sin formación de colas según el nivel de ocupación del robot.
+
+- **Segmentar periodos de operación:** aplicar técnicas de _clustering_ para distinguir periodos con y sin formación de colas según el nivel de ocupación del robot.
 - **Identificar patrones recurrentes:** utilizar reglas de asociación para encontrar combinaciones de variables temporales y operativas relacionadas con la formación de colas.
 - **Predecir la formación de colas:** desarrollar un modelo de clasificación que estime la presencia de colas en periodos específicos a partir de variables temporales y operativas.
 
 ## Metodología
 
-El proyecto sigue la metodología CRISP-DM (*Cross-Industry Standard Process for Data Mining*) de forma iterativa. Las fases se trabajan en función de los hallazgos y las necesidades del proyecto, por lo que es posible regresar a etapas anteriores para revisar objetivos, validar supuestos o ajustar el análisis a los datos disponibles.
+El proyecto sigue la metodología CRISP-DM (_Cross-Industry Standard Process for Data Mining_) de forma iterativa. Las fases se trabajan en función de los hallazgos y las necesidades del proyecto, por lo que es posible regresar a etapas anteriores para revisar objetivos, validar supuestos o ajustar el análisis a los datos disponibles.
 
 La documentación se organiza según las iteraciones realizadas y las fases de CRISP-DM involucradas. Los números de las carpetas identifican la secuencia de los entregables documentados, mientras que los números entre paréntesis corresponden a las fases de CRISP-DM y a sus respectivas versiones.
 
@@ -123,3 +124,18 @@ Para conocer el contexto, los objetivos de negocio, los criterios de éxito y lo
 - `one-page-summary.pdf`: resumen ejecutivo del entendimiento del negocio.
 
 La documentación y la estructura del repositorio podrán ampliarse conforme avance el proyecto. Toda nueva versión, modificación o incorporación de documentos metodológicos deberá reflejarse en `INDEX.md`, manteniendo una referencia consistente y confiable de los entregables de cada fase de CRISP-DM.
+
+## Iniciar el servidor
+
+Para inciar el servidor se tiene una aplciación de React como frontend y el backend está construido en fastapi
+
+```bash
+cd server/backend
+uvicorn main:app --reload
+```
+
+```bash
+cd server/frontend
+npm i
+npm run dev
+```
