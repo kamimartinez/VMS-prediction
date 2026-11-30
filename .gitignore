@@ -226,3 +226,12 @@ Datos/
 
 /data/
 reports
+
+# Frontend (server/frontend): React + Vite
+node_modules/
+.vite/
+*.local
+.env.*
+!.env.example
+npm-debug.log*
+.DS_Store
